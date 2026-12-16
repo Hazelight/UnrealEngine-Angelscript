@@ -2957,10 +2957,10 @@ void FAngelscriptPreprocessor::ParseIntoChunks(FFile& File)
 	int32 RawSize = File.RawCode.Len();
 	FString ChunkComment;
 
-	bool bInComment = false;
 	bool bInLineComment = false;
 	bool bInBlockComment = false;
-	bool bInString = false;
+	TCHAR StringQuote = 0;
+	bool bInHeredoc = false;
 
 	TArray<FMacro> PendingMacros;
 	TArray<FStreamReplace> PendingReplaces;
@@ -3187,10 +3187,12 @@ void FAngelscriptPreprocessor::ParseIntoChunks(FFile& File)
 
 	while (ChunkEnd < RawSize)
 	{
-		int16 Char = File.RawCode[ChunkEnd];
+		const TCHAR Char = File.RawCode[ChunkEnd];
+		const bool bInComment = bInLineComment || bInBlockComment;
+		const bool bInString = StringQuote != 0;
 
 		// Handle preprocessor ifdefs
-		if (Char == '#' && !bInComment)
+		if (Char == '#' && !bInComment && !bInString)
 		{
 			if ((RawSize - ChunkEnd) >= 7
 				&& FCString::Strncmp(&File.RawCode[ChunkEnd], TEXT("#ifdef "), 7) == 0)
@@ -3338,14 +3340,91 @@ void FAngelscriptPreprocessor::ParseIntoChunks(FFile& File)
 			}
 		}
 
+		// Track comments and literals before masking excluded code. Only active
+		// comments can supply documentation for the next declaration.
+		const int32 TokenStart = ChunkEnd;
+		if (Char == '\n')
+		{
+			if (bInLineComment)
+			{
+				bInLineComment = false;
+				if (!bIfDefStackIsFalse)
+					PrevCommentEnd = ChunkEnd;
+			}
+
+			NameLiteralStart = -1;
+			FormatStringStart = -1;
+			++LineNumber;
+		}
+		else if (bInBlockComment && Char == '*' && ChunkEnd + 1 < RawSize && File.RawCode[ChunkEnd + 1] == '/')
+		{
+			bInBlockComment = false;
+			++ChunkEnd;
+			if (!bIfDefStackIsFalse)
+				PrevCommentEnd = ChunkEnd + 1;
+		}
+		else if (!bInComment && !bInString && Char == '/' && ChunkEnd + 1 < RawSize)
+		{
+			const TCHAR NextChar = File.RawCode[ChunkEnd + 1];
+			if (NextChar == '/' || NextChar == '*')
+			{
+				bInLineComment = NextChar == '/';
+				bInBlockComment = NextChar == '*';
+				if (!bIfDefStackIsFalse)
+					PrevCommentStart = ChunkEnd;
+				++ChunkEnd;
+			}
+		}
+		else if (bInString && !bInHeredoc && Char == '\\' && ChunkEnd + 1 < RawSize
+			&& (File.RawCode[ChunkEnd + 1] == StringQuote || File.RawCode[ChunkEnd + 1] == '\\'))
+		{
+			// Consume escape pairs while the original characters are still available.
+			++ChunkEnd;
+		}
+		else if (!bInComment && (Char == '"' || Char == '\''))
+		{
+			const bool bTripleQuote = Char == '"' && ChunkEnd + 2 < RawSize
+				&& File.RawCode[ChunkEnd + 1] == '"' && File.RawCode[ChunkEnd + 2] == '"';
+			if (!bInString)
+			{
+				StringQuote = Char;
+				bInHeredoc = bTripleQuote;
+				if (bInHeredoc)
+					ChunkEnd += 2;
+			}
+			else if (Char == StringQuote && (!bInHeredoc || bTripleQuote))
+			{
+				if (bInHeredoc)
+					ChunkEnd += 2;
+				StringQuote = 0;
+				bInHeredoc = false;
+
+				if (NameLiteralStart != -1 && NameLiteralStart >= ChunkStart)
+				{
+					PendingReplaces.Add({NameLiteralStart-ChunkStart, ChunkEnd-ChunkStart+1,
+						GenerateStaticName(File, File.RawCode.Mid(NameLiteralStart+2, ChunkEnd - NameLiteralStart - 2))});
+					NameLiteralStart = -1;
+				}
+				else if (FormatStringStart != -1 && FormatStringStart >= ChunkStart)
+				{
+					FString FormatStr = File.RawCode.Mid(FormatStringStart + 2, ChunkEnd - FormatStringStart - 2);
+					FString GeneratedCode = GenerateFormatString(File, FormatStr);
+					PendingReplaces.Add({FormatStringStart-ChunkStart, ChunkEnd-ChunkStart+1, GeneratedCode});
+					FormatStringStart = -1;
+				}
+			}
+		}
+
 		if (bIfDefStackIsFalse)
 		{
-			// If we're currently ifdefed out, and we're not whitespace, turn into whitespace
-			if (Char != ' ' && Char != '\n' && Char != '\r' && Char != '\t')
+			for (int32 Index = TokenStart; Index <= ChunkEnd; ++Index)
 			{
-				Char = ' ';
-				File.RawCode[ChunkEnd] = ' ';
+				TCHAR& Ch = File.RawCode[Index];
+				if (Ch != ' ' && Ch != '\n' && Ch != '\r' && Ch != '\t')
+					Ch = ' ';
 			}
+			++ChunkEnd;
+			continue;
 		}
 
 		// Handle other preprocessor features
@@ -3752,95 +3831,6 @@ void FAngelscriptPreprocessor::ParseIntoChunks(FFile& File)
 				PendingMacros.Last().FunctionEndLineNumber = LineNumber;
 				FunctionExitScope = -1;
 			}
-		break;
-		case '/':
-			// Deal with comment starts
-			if ((RawSize - ChunkEnd) >= 2 && !bInComment && !bInString)
-			{
-				int64 NextChar = File.RawCode[ChunkEnd + 1];
-				if(NextChar == '/')
-				{
-					bInLineComment = true;
-					bInComment = true;
-
-					PrevCommentStart = ChunkEnd;
-
-					// Skip next slash
-					ChunkEnd += 1;
-				}
-				else if(NextChar == '*')
-				{
-					bInBlockComment = true;
-					bInComment = true;
-
-					PrevCommentStart = ChunkEnd;
-
-					// Skip next star
-					ChunkEnd += 1;
-				}
-			}
-		break;
-		case '*':
-			if ((RawSize - ChunkEnd) >= 2 && bInBlockComment)
-			{
-				int64 NextChar = File.RawCode[ChunkEnd + 1];
-				if(NextChar == '/')
-				{
-					bInBlockComment = false;
-					bInComment = false;
-
-					PrevCommentEnd = ChunkEnd+2;
-
-					// Skip next slash
-					ChunkEnd += 1;
-				}
-			}
-		break;
-		case '"':
-			if (!bInComment)
-			{
-				bool bInEscapeSequence = false;
-				if (bInString)
-				{
-					int CheckEscape = ChunkEnd-1;
-					while (CheckEscape >= 0 && File.RawCode[CheckEscape] == '\\')
-					{
-						bInEscapeSequence = !bInEscapeSequence;
-						CheckEscape -= 1;
-					}
-				}
-
-				if (!bInEscapeSequence)
-				{
-					bInString = !bInString;
-
-					if (!bInString && NameLiteralStart != -1 && NameLiteralStart >= ChunkStart)
-					{
-						PendingReplaces.Add({NameLiteralStart-ChunkStart, ChunkEnd-ChunkStart+1,
-							GenerateStaticName(File, File.RawCode.Mid(NameLiteralStart+2, ChunkEnd - NameLiteralStart - 2))});
-						NameLiteralStart = -1;
-					}
-					else if (!bInString && FormatStringStart != -1 && FormatStringStart >= ChunkStart)
-					{
-						FString FormatStr = File.RawCode.Mid(FormatStringStart + 2, ChunkEnd - FormatStringStart - 2);
-						FString GeneratedCode = GenerateFormatString(File, FormatStr);
-						PendingReplaces.Add({FormatStringStart-ChunkStart, ChunkEnd-ChunkStart+1, GeneratedCode});
-						FormatStringStart = -1;
-					}
-				}
-			}
-		break;
-		case '\n':
-			if (bInLineComment)
-			{
-				bInLineComment = false;
-				bInComment = false;
-				PrevCommentEnd = ChunkEnd;
-			}
-
-			NameLiteralStart = -1;
-			FormatStringStart = -1;
-			++LineNumber;
 		break;
 		}
 		ChunkEnd += 1;
